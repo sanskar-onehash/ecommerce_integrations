@@ -49,7 +49,7 @@
   {
    "fieldname": "erpnext_cost_center",
    "fieldtype": "Link",
-   "label": "OneHash Cost Center",
+   "label": "ERPNext Cost Center",
    "options": "Cost Center"
   },
   {
@@ -59,7 +59,7 @@
   {
    "fieldname": "erpnext_warehouse",
    "fieldtype": "Link",
-   "label": "OneHash Warehouse",
+   "label": "ERPNext Warehouse",
    "options": "Warehouse"
   },
   {
