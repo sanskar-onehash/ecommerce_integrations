@@ -1,13 +1,12 @@
 # Copyright (c) 2021, Frappe and contributors
 # For license information, please see LICENSE
 
-from typing import Dict, List, Optional, Tuple
+import requests
 
 import frappe
-import requests
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.utils import add_to_date, flt, get_datetime, get_link_to_form, now_datetime
 
 from ecommerce_integrations.controllers.setting import (
 	ERPNextWarehouse,
@@ -17,6 +16,7 @@ from ecommerce_integrations.controllers.setting import (
 from ecommerce_integrations.unicommerce.constants import (
 	ADDRESS_JSON_FIELD,
 	CHANNEL_ID_FIELD,
+	CHARGE_TAX_HEADS_MAP,
 	CUSTOMER_CODE_FIELD,
 	FACILITY_CODE_FIELD,
 	GRN_STOCK_ENTRY_TYPE,
@@ -29,6 +29,7 @@ from ecommerce_integrations.unicommerce.constants import (
 	ITEM_WIDTH_FIELD,
 	MANIFEST_GENERATED_CHECK,
 	ORDER_CODE_FIELD,
+	ORDER_DISPLAY_CODE_FIELD,
 	ORDER_INVOICE_STATUS_FIELD,
 	ORDER_ITEM_BATCH_NO,
 	ORDER_ITEM_CODE_FIELD,
@@ -60,6 +61,7 @@ class UnicommerceSettings(SettingController):
 			return
 
 		self.validate_warehouse_mapping()
+		self.validate_charge_items()
 		self.validate_auto_grn_settings()
 		if not self.access_token or now_datetime() >= get_datetime(self.expires_on):
 			try:
@@ -134,6 +136,78 @@ class UnicommerceSettings(SettingController):
 			entry_type.insert()
 			entry_type.add_comment(text="Entry type used for Auto GRN on unicommerce, do not modify.")
 
+	def validate_charge_items(self):
+		"""Charge items should be known charges, unique per charge and tax rate, and items a sales invoice accepts."""
+
+		if not self.get("add_charges_as_items"):
+			return
+
+		# invoice insert rejects these items, so catch them here
+		charge_item_codes = [row.item_code for row in self.charge_items]
+
+		def invalid_items(**filters) -> set[str]:
+			return set(
+				frappe.get_all("Item", filters={"name": ("in", charge_item_codes), **filters}, pluck="name")
+			)
+
+		disabled_items = invalid_items(disabled=1)
+		non_sales_items = invalid_items(is_sales_item=0)
+		stock_items = invalid_items(is_stock_item=1)
+		configured = set()
+		item_tax_rates = {}
+
+		for row in self.charge_items:
+			tax_rate = flt(row.tax_rate)
+
+			if row.charge not in CHARGE_TAX_HEADS_MAP:
+				frappe.throw(
+					_("Row #{0}: {1} is not a supported charge. Use one of {2}.").format(
+						row.idx, row.charge, ", ".join(CHARGE_TAX_HEADS_MAP)
+					),
+					title=_("Unknown Charge"),
+				)
+
+			if (row.charge, tax_rate) in configured:
+				frappe.throw(
+					_("Row #{0}: {1} is already configured at {2}%.").format(row.idx, row.charge, tax_rate),
+					title=_("Duplicate Charge Item"),
+				)
+
+			configured.add((row.charge, tax_rate))
+
+			# tax breakup holds one rate per item
+			if item_tax_rates.setdefault(row.item_code, tax_rate) != tax_rate:
+				frappe.throw(
+					_("Row #{0}: {1} is already used at {2}%. Use a separate item for each tax rate.").format(
+						row.idx, get_link_to_form("Item", row.item_code), item_tax_rates[row.item_code]
+					),
+					title=_("Charge Item at Multiple Tax Rates"),
+				)
+
+			if row.item_code in disabled_items:
+				frappe.throw(
+					_(
+						"Row #{0}: {1} is disabled, so it cannot bill {2}. Enable it or use another item."
+					).format(row.idx, get_link_to_form("Item", row.item_code), row.charge),
+					title=_("Disabled Charge Item"),
+				)
+
+			if row.item_code in non_sales_items:
+				frappe.throw(
+					_(
+						"Row #{0}: {1} is not a sales item, so it cannot bill {2}. Use an item that can be sold."
+					).format(row.idx, get_link_to_form("Item", row.item_code), row.charge),
+					title=_("Non Sales Charge Item"),
+				)
+
+			if row.item_code in stock_items:
+				frappe.throw(
+					_("Row #{0}: {1} maintains stock, so it cannot bill {2}. Use a service item.").format(
+						row.idx, get_link_to_form("Item", row.item_code), row.charge
+					),
+					title=_("Stock Item as Charge Item"),
+				)
+
 	def validate_warehouse_mapping(self):
 		erpnext_whs = {wh_map.erpnext_warehouse for wh_map in self.warehouse_mapping}
 		integration_whs = {wh_map.unicommerce_facility_code for wh_map in self.warehouse_mapping}
@@ -143,18 +217,16 @@ class UnicommerceSettings(SettingController):
 				_("Warehouse Mapping should be unique and one-to-one without repeating same warehouses.")
 			)
 
-	def get_erpnext_warehouses(self, all_wh=False) -> List[ERPNextWarehouse]:
+	def get_erpnext_warehouses(self, all_wh=False) -> list[ERPNextWarehouse]:
 		"""Get list of configured ERPNext warehouses.
 
 		all_wh flag ignores enabled status.
 		"""
-		return [
-			wh_map.erpnext_warehouse for wh_map in self.warehouse_mapping if wh_map.enabled or all_wh
-		]
+		return [wh_map.erpnext_warehouse for wh_map in self.warehouse_mapping if wh_map.enabled or all_wh]
 
 	def get_erpnext_to_integration_wh_mapping(
 		self, all_wh=False
-	) -> Dict[ERPNextWarehouse, IntegrationWarehouse]:
+	) -> dict[ERPNextWarehouse, IntegrationWarehouse]:
 		"""Get enabled mapping from ERPNextWarehouse to Unicommerce facility.
 
 		all_wh flag ignores enabled status."""
@@ -166,7 +238,7 @@ class UnicommerceSettings(SettingController):
 
 	def get_integration_to_erpnext_wh_mapping(
 		self, all_wh=False
-	) -> Dict[IntegrationWarehouse, ERPNextWarehouse]:
+	) -> dict[IntegrationWarehouse, ERPNextWarehouse]:
 		"""Get enabled mapping from Unicommerce facility to ERPNext warehouse.
 
 		all_wh flag ignores enabled status."""
@@ -174,8 +246,8 @@ class UnicommerceSettings(SettingController):
 
 		return {v: k for k, v in reverse_map.items()}
 
-	def get_company_addresses(self, facility_code: str) -> Tuple[Optional[str], Optional[str]]:
-		""" Get mapped company billing and shipping addresses."""
+	def get_company_addresses(self, facility_code: str) -> tuple[str | None, str | None]:
+		"""Get mapped company billing and shipping addresses."""
 		for wh_map in self.warehouse_mapping:
 			if wh_map.unicommerce_facility_code == facility_code:
 				return wh_map.company_address, wh_map.dispatch_address
@@ -183,7 +255,6 @@ class UnicommerceSettings(SettingController):
 
 
 def setup_custom_fields(update=True):
-
 	custom_sections = {
 		"Sales Order": [
 			dict(
@@ -262,10 +333,18 @@ def setup_custom_fields(update=True):
 				search_index=1,
 			),
 			dict(
+				fieldname=ORDER_DISPLAY_CODE_FIELD,
+				label="Unicommerce Display Order No.",
+				fieldtype="Data",
+				insert_after=ORDER_CODE_FIELD,
+				read_only=1,
+				search_index=1,
+			),
+			dict(
 				fieldname=CHANNEL_ID_FIELD,
 				label="Unicommerce Channel",
 				fieldtype="Link",
-				insert_after=ORDER_CODE_FIELD,
+				insert_after=ORDER_DISPLAY_CODE_FIELD,
 				read_only=1,
 				options="Unicommerce Channel",
 				search_index=1,
@@ -359,10 +438,18 @@ def setup_custom_fields(update=True):
 				search_index=1,
 			),
 			dict(
+				fieldname=ORDER_DISPLAY_CODE_FIELD,
+				label="Unicommerce Display Order No.",
+				fieldtype="Data",
+				insert_after=ORDER_CODE_FIELD,
+				read_only=1,
+				search_index=1,
+			),
+			dict(
 				fieldname=CHANNEL_ID_FIELD,
 				label="Unicommerce Channel",
 				fieldtype="Link",
-				insert_after=ORDER_CODE_FIELD,
+				insert_after=ORDER_DISPLAY_CODE_FIELD,
 				read_only=1,
 				options="Unicommerce Channel",
 				search_index=1,
@@ -446,12 +533,20 @@ def setup_custom_fields(update=True):
 				fieldtype="Data",
 				insert_after="unicommerce_section",
 				read_only=1,
+				search_index=1,
+			),
+			dict(
+				fieldname=ORDER_DISPLAY_CODE_FIELD,
+				label="Unicommerce Display Order No.",
+				fieldtype="Data",
+				insert_after=ORDER_CODE_FIELD,
+				read_only=1,
 			),
 			dict(
 				fieldname=UNICOMMERCE_SHIPPING_ID,
 				label="Unicommerce Shipment Id",
 				fieldtype="Data",
-				insert_after=ORDER_CODE_FIELD,
+				insert_after=ORDER_DISPLAY_CODE_FIELD,
 				read_only=1,
 			),
 		],

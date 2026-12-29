@@ -1,8 +1,10 @@
 import json
 from collections import defaultdict, namedtuple
-from typing import Any, Dict, Iterator, List, NewType, Optional, Set, Tuple
+from collections.abc import Iterator
+from typing import Any, NewType
 
 import frappe
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import add_to_date, flt
 
 from ecommerce_integrations.controllers.scheduling import need_to_run
@@ -16,6 +18,7 @@ from ecommerce_integrations.unicommerce.constants import (
 	IS_COD_CHECKBOX,
 	MODULE_NAME,
 	ORDER_CODE_FIELD,
+	ORDER_DISPLAY_CODE_FIELD,
 	ORDER_ITEM_BATCH_NO,
 	ORDER_ITEM_CODE_FIELD,
 	ORDER_STATUS_FIELD,
@@ -29,7 +32,10 @@ from ecommerce_integrations.unicommerce.product import import_product_from_unico
 from ecommerce_integrations.unicommerce.utils import create_unicommerce_log, get_unicommerce_date
 from ecommerce_integrations.utils.taxation import get_dummy_tax_category
 
-UnicommerceOrder = NewType("UnicommerceOrder", Dict[str, Any])
+UnicommerceOrder = NewType("UnicommerceOrder", dict[str, Any])
+
+# {(tax head, tax rate): item code} for charges billed as invoice items
+ChargeItems = dict[tuple[str, float], str]
 
 
 def sync_new_orders(client: UnicommerceAPIClient = None, force=False):
@@ -61,10 +67,7 @@ def sync_new_orders(client: UnicommerceAPIClient = None, force=False):
 			_create_sales_invoices(order, sales_order, client)
 
 
-def _get_new_orders(
-	client: UnicommerceAPIClient, status: Optional[str]
-) -> Optional[Iterator[UnicommerceOrder]]:
-
+def _get_new_orders(client: UnicommerceAPIClient, status: str | None) -> Iterator[UnicommerceOrder] | None:
 	"""Search new sales order from unicommerce."""
 
 	updated_since = 24 * 60  # minutes
@@ -124,13 +127,18 @@ def _create_sales_invoices(unicommerce_order, sales_order, client: UnicommerceAP
 			frappe.flags.request_id = None
 
 
-def create_order(payload: UnicommerceOrder, request_id: Optional[str] = None, client=None) -> None:
-
+def create_order(payload: UnicommerceOrder, request_id: str | None = None, client=None) -> None:
 	order = payload
 
 	existing_so = frappe.db.get_value("Sales Order", {ORDER_CODE_FIELD: order["code"]})
 	if existing_so:
 		so = frappe.get_doc("Sales Order", existing_so)
+		# Backfill display order no. on orders synced before the field existed, and
+		# propagate it onto the invoices / delivery notes already made from this order.
+		display_order_code = order.get("displayOrderCode")
+		if display_order_code and not so.get(ORDER_DISPLAY_CODE_FIELD):
+			backfill_display_order_code(order["code"], display_order_code)
+			so.reload()
 		return so
 
 	# If a sales order already exists, then every time it's executed
@@ -158,7 +166,24 @@ def create_order(payload: UnicommerceOrder, request_id: Optional[str] = None, cl
 		return order
 
 
-def _sync_order_items(order: UnicommerceOrder, client: UnicommerceAPIClient) -> Set[str]:
+def backfill_display_order_code(uni_order_code: str, display_order_code: str | None) -> None:
+	"""Copy the display order no. onto an order and its Sales Invoices / Delivery Notes
+	that were created before the field existed (they carry the same order code)."""
+	if not display_order_code:
+		return
+
+	# Order last, so a failed backfill leaves it blank for the next re-sync to retry.
+	for doctype in ("Sales Invoice", "Delivery Note", "Sales Order"):
+		dt = frappe.qb.DocType(doctype)
+		(
+			frappe.qb.update(dt)
+			.set(dt[ORDER_DISPLAY_CODE_FIELD], display_order_code)
+			.where(dt[ORDER_CODE_FIELD] == uni_order_code)
+			.where(Coalesce(dt[ORDER_DISPLAY_CODE_FIELD], "") == "")
+		).run()
+
+
+def _sync_order_items(order: UnicommerceOrder, client: UnicommerceAPIClient) -> set[str]:
 	"""Ensure all items are synced before processing order.
 
 	If not synced then product sync for specific item is initiated"""
@@ -174,7 +199,6 @@ def _sync_order_items(order: UnicommerceOrder, client: UnicommerceAPIClient) -> 
 
 
 def _create_order(order: UnicommerceOrder, customer) -> None:
-
 	channel_config = frappe.get_doc("Unicommerce Channel", order["channel"])
 	settings = frappe.get_cached_doc(SETTINGS_DOCTYPE)
 
@@ -189,6 +213,7 @@ def _create_order(order: UnicommerceOrder, customer) -> None:
 			"customer": customer.name,
 			"naming_series": channel_config.sales_order_series or settings.sales_order_series,
 			ORDER_CODE_FIELD: order["code"],
+			ORDER_DISPLAY_CODE_FIELD: order.get("displayOrderCode"),
 			ORDER_STATUS_FIELD: order["status"],
 			CHANNEL_ID_FIELD: order["channel"],
 			FACILITY_CODE_FIELD: facility_code,
@@ -219,9 +244,8 @@ def _create_order(order: UnicommerceOrder, customer) -> None:
 
 
 def _get_line_items(
-	line_items, default_warehouse: Optional[str] = None, is_cancelled: bool = False
-) -> List[Dict[str, Any]]:
-
+	line_items, default_warehouse: str | None = None, is_cancelled: bool = False
+) -> list[dict[str, Any]]:
 	settings = frappe.get_cached_doc(SETTINGS_DOCTYPE)
 	wh_map = settings.get_integration_to_erpnext_wh_mapping(all_wh=True)
 	so_items = []
@@ -249,8 +273,12 @@ def _get_line_items(
 	return so_items
 
 
-def get_taxes(line_items, channel_config) -> List:
+def get_taxes(line_items, channel_config, charge_items: ChargeItems | None = None) -> list:
+	"""Build taxes for an order / invoice. Charges in charge_items are billed as items, not tax rows."""
+
 	taxes = []
+	charge_items = charge_items or {}
+	billed_as_item = get_charge_tax_heads(charge_items)
 
 	# Note: Tax details are NOT available during SO stage.
 	# Fields are also different hence during SO stage this function won't capture GST.
@@ -267,14 +295,27 @@ def get_taxes(line_items, channel_config) -> List:
 		item_code = ecommerce_item.get_erpnext_item_code(
 			integration=MODULE_NAME, integration_item_code=item["itemSku"]
 		)
+		line_tax_rate = get_tax_rate(item)
+
 		for tax_head, unicommerce_field in TAX_FIELDS_MAPPING.items():
+			if tax_head in billed_as_item:
+				# billed as an invoice item, at every rate, so callers build the
+				# charge items first to catch a rate that has no item
+				continue
+
 			tax_amount = flt(item.get(unicommerce_field)) or 0.0
 			tax_rate_field = TAX_RATE_FIELDS_MAPPING.get(tax_head, "")
 			tax_rate = item.get(tax_rate_field, 0.0)
 
 			tax_map[tax_head] += tax_amount
 
-			item_wise_tax_map[tax_head][item_code] = [tax_rate, tax_amount]
+			# move tax on charges from the item to the charge items
+			charge_taxes = _get_charge_taxes(item, tax_rate, line_tax_rate, charge_items)
+			item_taxes = (*charge_taxes.items(), (item_code, tax_amount - sum(charge_taxes.values())))
+
+			item_wise_tax = item_wise_tax_map[tax_head]
+			for code, amount in item_taxes:
+				item_wise_tax[code] = _add_item_tax(item_wise_tax.get(code), tax_rate, amount)
 
 	taxes = []
 
@@ -295,13 +336,54 @@ def get_taxes(line_items, channel_config) -> List:
 	return taxes
 
 
+def _add_item_tax(existing: list | None, tax_rate, tax_amount) -> list:
+	"""Get an item's tax breakup entry with a line's tax added, adding up lines of the same item."""
+
+	existing_rate, existing_amount = existing or (tax_rate, 0.0)
+	return [tax_rate or existing_rate, flt(existing_amount + tax_amount, 2)]
+
+
+def _get_charge_taxes(
+	line_item, tax_rate, line_tax_rate: float, charge_items: ChargeItems
+) -> dict[str, float]:
+	"""Get tax on a line's charges billed as items, as {charge item: tax amount}."""
+
+	charge_taxes = defaultdict(float)
+
+	if not tax_rate:
+		return charge_taxes
+
+	for (tax_head, rate), charge_item in charge_items.items():
+		if rate != line_tax_rate:
+			continue
+
+		charge = flt(line_item.get(TAX_FIELDS_MAPPING[tax_head]))
+		if charge:
+			charge_taxes[charge_item] += flt(charge * tax_rate / 100, 2)
+
+	return charge_taxes
+
+
+def get_tax_rate(line_item) -> float:
+	"""Get total tax rate of a Unicommerce line."""
+
+	return sum(flt(line_item.get(rate_field)) for rate_field in TAX_RATE_FIELDS_MAPPING.values())
+
+
+def get_charge_tax_heads(charge_items: ChargeItems) -> tuple[str, ...]:
+	"""Get tax heads of charges billed as invoice items."""
+
+	configured = {tax_head for tax_head, _rate in charge_items}
+	return tuple(tax_head for tax_head in TAX_FIELDS_MAPPING if tax_head in configured)
+
+
 def _get_facility_code(line_items) -> str:
 	facility_codes = {item.get("facilityCode") for item in line_items}
 
 	if len(facility_codes) > 1:
 		frappe.throw("Multiple facility codes found in single order")
 
-	return list(facility_codes)[0]
+	return next(iter(facility_codes))
 
 
 def update_shipping_info(doc, method=None):
@@ -330,9 +412,7 @@ def _update_package_info_on_unicommerce(so_code):
 		shipping_packages = updated_so_data.get("shippingPackages")
 
 		if not shipping_packages:
-			frappe.throw(
-				frappe._("Shipping package not present on Unicommerce for order {}").format(so.name)
-			)
+			frappe.throw(frappe._("Shipping package not present on Unicommerce for order {}").format(so.name))
 
 		shipping_package_code = shipping_packages[0].get("code")
 
@@ -356,7 +436,7 @@ def _update_package_info_on_unicommerce(so_code):
 		raise
 
 
-def _get_batch_no(so_line_item) -> Optional[str]:
+def _get_batch_no(so_line_item) -> str | None:
 	"""If specified vendor batch code is valid batch number in ERPNext then get batch no.
 
 	SO line items contain batch no detail like this:
@@ -374,9 +454,7 @@ def _get_batch_no(so_line_item) -> Optional[str]:
 	        }
 	},
 	"""
-	batch_no = ((so_line_item.get("batchDTO") or {}).get("batchFieldsDTO") or {}).get(
-		"vendorBatchNumber"
-	)
+	batch_no = ((so_line_item.get("batchDTO") or {}).get("batchFieldsDTO") or {}).get("vendorBatchNumber")
 	if batch_no and frappe.db.exists("Batch", batch_no):
 		return batch_no
 

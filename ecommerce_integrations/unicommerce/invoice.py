@@ -1,19 +1,23 @@
 import base64
 import json
 from collections import defaultdict
-from typing import Any, Dict, List, NewType, Optional
+from typing import Any, NewType
+
+import requests
 
 import frappe
-import requests
-from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
-from frappe import _
+from frappe import _, _dict
 from frappe.utils import cint, flt, nowdate
 from frappe.utils.file_manager import save_file
+
+from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
 
 from ecommerce_integrations.ecommerce_integrations.doctype.ecommerce_item import ecommerce_item
 from ecommerce_integrations.unicommerce.api_client import UnicommerceAPIClient
 from ecommerce_integrations.unicommerce.constants import (
 	CHANNEL_ID_FIELD,
+	CHANNEL_TAX_ACCOUNT_FIELD_MAP,
+	CHARGE_TAX_HEADS_MAP,
 	FACILITY_CODE_FIELD,
 	INVOICE_CODE_FIELD,
 	IS_COD_CHECKBOX,
@@ -25,16 +29,21 @@ from ecommerce_integrations.unicommerce.constants import (
 	SHIPPING_PACKAGE_CODE_FIELD,
 	SHIPPING_PACKAGE_STATUS_FIELD,
 	SHIPPING_PROVIDER_CODE,
+	TAX_FIELDS_MAPPING,
 	TRACKING_CODE_FIELD,
 )
-from ecommerce_integrations.unicommerce.order import get_taxes
+from ecommerce_integrations.unicommerce.order import (
+	ChargeItems,
+	get_charge_tax_heads,
+	get_tax_rate,
+	get_taxes,
+)
 from ecommerce_integrations.unicommerce.utils import (
 	create_unicommerce_log,
 	get_unicommerce_date,
 	remove_non_alphanumeric_chars,
 )
 
-JsonDict = Dict[str, Any]
 SOCode = NewType("SOCode", str)
 
 # TypedDict
@@ -42,18 +51,16 @@ SOCode = NewType("SOCode", str)
 # 	item_code: str
 # 	warehouse: str
 # 	batch_no: str
-ItemWHAlloc = Dict[str, str]
+ItemWHAlloc = dict[str, str]
 
 
-WHAllocation = Dict[SOCode, List[ItemWHAlloc]]
+WHAllocation = dict[SOCode, list[ItemWHAlloc]]
 
 INVOICED_STATE = ["PACKED", "READY_TO_SHIP", "DISPATCHED", "MANIFESTED", "SHIPPED", "DELIVERED"]
 
 
 @frappe.whitelist()
-def generate_unicommerce_invoices(
-	sales_orders: List[SOCode], warehouse_allocation: Optional[WHAllocation] = None
-):
+def generate_unicommerce_invoices(sales_orders: Any, warehouse_allocation: Any = None):
 	"""Request generation of invoice to Unicommerce and sync that invoice.
 
 	1. Get shipping package details using get_sale_order
@@ -126,8 +133,8 @@ def generate_unicommerce_invoices(
 
 
 def bulk_generate_invoices(
-	sales_orders: List[SOCode],
-	warehouse_allocation: Optional[WHAllocation] = None,
+	sales_orders: list[SOCode],
+	warehouse_allocation: WHAllocation | None = None,
 	request_id=None,
 	client=None,
 ):
@@ -153,6 +160,8 @@ def bulk_generate_invoices(
 
 
 def _log_invoice_generation(sales_orders, failed_orders):
+	if not sales_orders:
+		return
 
 	failed_orders = set(failed_orders)
 	failed_orders.update(_get_orders_with_missing_invoice(sales_orders))
@@ -163,7 +172,7 @@ def _log_invoice_generation(sales_orders, failed_orders):
 	failure_message = "\n".join(
 		[
 			f"generate invoices: {percent_success:.3%} invoices successful\n",
-			f"Failred orders = {', '.join(failed_orders)}",
+			f"Failed orders = {', '.join(failed_orders)}",
 			f"Requested orders = {', '.join(sales_orders)}",
 		]
 	)
@@ -171,7 +180,8 @@ def _log_invoice_generation(sales_orders, failed_orders):
 	update_invoicing_status(failed_orders, "Failed")
 	update_invoicing_status(successful_orders, "Success")
 
-	status = {0.0: "Failure", 100.0: "Success"}.get(percent_success) or "Partial Success"
+	# percent_success is a fraction, so the all-succeeded key is 1.0.
+	status = {0.0: "Failure", 1.0: "Success"}.get(percent_success) or "Partial Success"
 	create_unicommerce_log(status=status, message=failure_message)
 
 
@@ -187,9 +197,12 @@ def _get_orders_with_missing_invoice(sales_orders):
 	return missing_invoices
 
 
-def update_invoicing_status(sales_orders: List[str], status: str) -> None:
+def update_invoicing_status(sales_orders: list[str], status: str) -> None:
 	if not sales_orders:
 		return
+
+	# `in %s` needs a list/tuple; a set renders as its Python repr and breaks the query.
+	sales_orders = list(sales_orders)
 
 	frappe.db.sql(
 		f"""update `tabSales Order`
@@ -236,9 +249,7 @@ def _validate_wh_allocation(warehouse_allocation: WHAllocation):
 				frappe.throw(msg)
 
 
-def _generate_invoice(
-	client: UnicommerceAPIClient, erpnext_order, channel_config, warehouse_allocation=None
-):
+def _generate_invoice(client: UnicommerceAPIClient, erpnext_order, channel_config, warehouse_allocation=None):
 	unicommerce_so_code = erpnext_order.get(ORDER_CODE_FIELD)
 
 	so_data = client.get_sales_order(unicommerce_so_code)
@@ -286,16 +297,12 @@ def _fetch_and_sync_invoice(
 	"""
 
 	so_data = client.get_sales_order(unicommerce_so_code)
-	shipping_packages = [
-		d["code"] for d in so_data["shippingPackages"] if d["status"] in INVOICED_STATE
-	]
+	shipping_packages = [d["code"] for d in so_data["shippingPackages"] if d["status"] in INVOICED_STATE]
 
 	for package in shipping_packages:
 		invoice_response = invoice_responses.get(package) or {}
 		invoice_data = client.get_sales_invoice(package, facility_code)["invoice"]
-		label_pdf = fetch_label_pdf(
-			package, invoice_response, client=client, facility_code=facility_code
-		)
+		label_pdf = fetch_label_pdf(package, invoice_response, client=client, facility_code=facility_code)
 		create_sales_invoice(
 			invoice_data,
 			erpnext_so_code,
@@ -308,14 +315,14 @@ def _fetch_and_sync_invoice(
 
 
 def create_sales_invoice(
-	si_data: JsonDict,
+	si_data: _dict,
 	so_code: str,
 	update_stock=0,
 	submit=True,
 	shipping_label=None,
 	warehouse_allocations=None,
 	invoice_response=None,
-	so_data: Optional[JsonDict] = None,
+	so_data: _dict | None = None,
 ):
 	"""Create ERPNext Sales Invcoice using Unicommerce sales invoice data and related Sales order.
 
@@ -351,9 +358,7 @@ def create_sales_invoice(
 	shipping_package_code = si_data.get("shippingPackageCode")
 	shipping_package_info = _get_shipping_package(so_data, shipping_package_code) or {}
 
-	tracking_no = invoice_response.get("trackingNumber") or shipping_package_info.get(
-		"trackingNumber"
-	)
+	tracking_no = invoice_response.get("trackingNumber") or shipping_package_info.get("trackingNumber")
 	shipping_provider_code = (
 		invoice_response.get("shippingProviderCode")
 		or shipping_package_info.get("shippingProvider")
@@ -362,11 +367,17 @@ def create_sales_invoice(
 	shipping_package_status = shipping_package_info.get("status")
 
 	si = make_sales_invoice(so.name)
+	charge_items = _get_charge_items(settings)
+
 	si_line_items = _get_line_items(
 		uni_line_items, warehouse, so.name, channel_config.cost_center, warehouse_allocations
 	)
+	# keep before get_taxes, which drops the tax rows of these charges
+	si_line_items += _get_charge_line_items(
+		uni_line_items, channel_config.cost_center, charge_items, channel_config
+	)
 	si.set("items", si_line_items)
-	si.set("taxes", get_taxes(uni_line_items, channel_config))
+	si.set("taxes", get_taxes(uni_line_items, channel_config, charge_items))
 	si.set(INVOICE_CODE_FIELD, si_data["code"])
 	si.set(SHIPPING_PACKAGE_CODE_FIELD, shipping_package_code)
 	si.set(SHIPPING_PROVIDER_CODE, shipping_provider_code)
@@ -412,10 +423,10 @@ def create_sales_invoice(
 
 def attach_unicommerce_docs(
 	sales_invoice: str,
-	invoice: Optional[str],
-	label: Optional[str],
-	invoice_code: Optional[str],
-	package_code: Optional[str],
+	invoice: str | None,
+	label: str | None,
+	invoice_code: str | None,
+	package_code: str | None,
 ) -> None:
 	"""Attach invoice and label to specified sales invoice.
 
@@ -452,9 +463,9 @@ def _get_line_items(
 	warehouse: str,
 	so_code: str,
 	cost_center: str,
-	warehouse_allocations: Optional[WHAllocation] = None,
-) -> List[Dict[str, Any]]:
-	""" Invoice items can be different and are consolidated, hence recomputing is required """
+	warehouse_allocations: WHAllocation | None = None,
+) -> list[dict[str, Any]]:
+	"""Invoice items can be different and are consolidated, hence recomputing is required"""
 
 	si_items = []
 	for item in line_items:
@@ -481,15 +492,88 @@ def _get_line_items(
 	return si_items
 
 
-def _assign_wh_and_so_row(line_items, warehouse_allocation: List[ItemWHAlloc], so_code: str):
+def _get_charge_items(settings) -> ChargeItems:
+	"""Get charges billed as invoice items, as {(tax head, tax rate): item code}."""
 
+	if not settings.get("add_charges_as_items"):
+		return {}
+
+	charge_items = {}
+
+	for row in settings.charge_items:
+		for tax_head in CHARGE_TAX_HEADS_MAP.get(row.charge, ()):
+			charge_items[(tax_head, flt(row.tax_rate))] = row.item_code
+
+	return charge_items
+
+
+def _get_charge_line_items(
+	line_items, cost_center: str, charge_items: ChargeItems, channel_config
+) -> list[dict[str, Any]]:
+	"""Build invoice items for charges billed as items, one per charge and tax rate."""
+
+	if not charge_items:
+		return []
+
+	billed_as_item = get_charge_tax_heads(charge_items)
+	# Both Unicommerce shipping fields represent the same configured charge. Group
+	# by the resulting invoice row so aliases cannot create duplicate item rows.
+	charge_wise_totals = defaultdict(float)  # (item code, tax rate, income account) -> amount
+	missing = set()
+
+	for item in line_items:
+		tax_rate = get_tax_rate(item)
+
+		for tax_head in (head for heads in CHARGE_TAX_HEADS_MAP.values() for head in heads):
+			charge = flt(item.get(TAX_FIELDS_MAPPING[tax_head]))
+			if not charge:
+				continue
+
+			if (tax_head, tax_rate) in charge_items:
+				item_code = charge_items[(tax_head, tax_rate)]
+				income_account = channel_config.get(CHANNEL_TAX_ACCOUNT_FIELD_MAP[tax_head])
+				charge_wise_totals[(item_code, tax_rate, income_account)] += charge
+			elif tax_head in billed_as_item or tax_rate:
+				missing.add((tax_head, tax_rate))
+
+	if missing:
+		charge_of_tax_head = {
+			head: charge for charge, heads in CHARGE_TAX_HEADS_MAP.items() for head in heads
+		}
+		frappe.throw(
+			_("No charge item is configured for {}. Add one in Unicommerce Settings.").format(
+				", ".join(f"{charge_of_tax_head[head]} at {tax_rate}%" for head, tax_rate in sorted(missing))
+			),
+			title=_("Charge Item Missing"),
+		)
+
+	charge_lines = []
+
+	for (item_code, _tax_rate, income_account), charge in charge_wise_totals.items():
+		charge = flt(charge, 2)
+		if not charge:
+			continue
+
+		charge_lines.append(
+			{
+				"item_code": item_code,
+				"rate": charge,
+				"qty": 1,
+				"stock_uom": "Nos",
+				"cost_center": cost_center,
+				"income_account": income_account,
+			}
+		)
+
+	return charge_lines
+
+
+def _assign_wh_and_so_row(line_items, warehouse_allocation: list[ItemWHAlloc], so_code: str):
 	so_items = frappe.get_doc("Sales Order", so_code).items
 	so_item_price_map = {d.name: d.rate for d in so_items}
 
 	# remove cancelled items
-	warehouse_allocation = [
-		d for d in warehouse_allocation if d["sales_order_row"] in so_item_price_map
-	]
+	warehouse_allocation = [d for d in warehouse_allocation if d["sales_order_row"] in so_item_price_map]
 
 	# update price
 	for item in warehouse_allocation:
@@ -501,7 +585,7 @@ def _assign_wh_and_so_row(line_items, warehouse_allocation: List[ItemWHAlloc], s
 	line_items.sort(key=sort_key)
 
 	# update references
-	for item, wh_alloc in zip(line_items, warehouse_allocation):
+	for item, wh_alloc in zip(line_items, warehouse_allocation, strict=True):
 		item["so_detail"] = wh_alloc["sales_order_row"]
 		item["warehouse"] = wh_alloc["warehouse"]
 		item["batch_no"] = wh_alloc.get("batch_no")
@@ -510,7 +594,7 @@ def _assign_wh_and_so_row(line_items, warehouse_allocation: List[ItemWHAlloc], s
 
 
 def _verify_total(si, si_data) -> None:
-	""" Leave a comment if grand total does not match unicommerce total"""
+	"""Leave a comment if grand total does not match unicommerce total"""
 	if abs(si.grand_total - flt(si_data["total"])) > 0.5:
 		si.add_comment(text=f"Invoice totals mismatch: Unicommerce reported total of {si_data['total']}")
 
@@ -541,7 +625,6 @@ def make_payment_entry(invoice, channel_config, invoice_posting_date=None):
 
 
 def fetch_label_pdf(package, invoicing_response, client, facility_code):
-
 	if invoicing_response and invoicing_response.get("shippingLabelLink"):
 		link = invoicing_response.get("shippingLabelLink")
 		return fetch_pdf_as_base64(link)
